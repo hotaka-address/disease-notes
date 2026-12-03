@@ -20,6 +20,8 @@ const ICONS = {
   x: 'M18 6L6 18M6 6l12 12',
   settings: `M4 6h8M16 6h4M4 12h2M10 12h10M4 18h11M19 18h1${circ(14, 6, 2)}${circ(8, 12, 2)}${circ(17, 18, 2)}`,
   camera: `M5 7h1a2 2 0 0 0 2-2a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1a2 2 0 0 0 2 2h1a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2${circ(12, 13, 3)}`,
+  scan: 'M4 8V6a2 2 0 0 1 2-2h2M4 16v2a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v2M16 20h2a2 2 0 0 0 2-2v-2M8 10h8M8 14h5',
+  clipboard: 'M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 3h6v4H9z',
   'photo-plus': 'M15 8h.01M12.5 21H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v6.5M3 16l5-5c.93-.9 2.07-.9 3 0l4 4M14 14l1-1c.67-.64 1.44-.82 2.17-.54M16 19h6M19 16v6',
   dots: `${circ(5, 12, 1)}${circ(12, 12, 1)}${circ(19, 12, 1)}`,
   'chevron-left': 'M15 6l-6 6l6 6',
@@ -241,8 +243,8 @@ $('#docList').addEventListener('click', e => {
 $('#search').addEventListener('input', e => { query = e.target.value; renderList(); });
 $('#sbToggle').addEventListener('click', () => (sidebarOpen() ? closeSidebar() : openSidebar()));
 $('#scrim').addEventListener('click', closeSidebar);
-$('#newDoc').addEventListener('click', () => openNewDoc());
-$('#emptyNew').addEventListener('click', () => openNewDoc());
+$('#newDoc').addEventListener('click', () => createDoc());
+$('#emptyNew').addEventListener('click', () => createDoc());
 
 /* 左端からスワイプで一覧を出す / 左へスワイプで閉じる */
 let swipe = null;
@@ -265,38 +267,65 @@ document.addEventListener('touchend', () => { swipe = null; });
 /* =========================================================
    記事・タブ
    ========================================================= */
-function openNewDoc() {
-  const card = openModal(`
-    <h3>記事を追加</h3>
-    <label class="fld">名前<input id="nTitle" autocomplete="off" placeholder="脳梗塞"></label>
-    <label class="fld">別名（検索で引っかける言葉。「、」で区切る）<input id="nAlias" autocomplete="off" autocapitalize="off" placeholder="脳卒中、stroke、CI"></label>
-    <div class="fld">タブ</div>
-    <div class="tabpick">${PRESET_TABS.map(n => `<label class="check"><input type="checkbox" value="${n}" checked> ${n}</label>`).join('')}</div>
-    <div class="err" id="nErr"></div>
-    <div class="actions"><button class="secondary" id="nCancel">キャンセル</button><button class="primary" id="nOk">追加</button></div>`);
-  setTimeout(() => $('#nTitle', card).focus(), 50);
-  $('#nCancel', card).onclick = closeModal;
-  const ok = async () => {
-    const title = $('#nTitle', card).value.trim();
-    const tabs = $$('.tabpick input:checked', card).map(x => x.value);
-    if (!title) { $('#nErr', card).textContent = '名前を入力してください'; return; }
-    if (!tabs.length) { $('#nErr', card).textContent = 'タブを1つ以上選んでください'; return; }
-    await flushSave();
-    const d = newDocObj(title, tabs);
-    d.aliases = $('#nAlias', card).value.trim();
-    docs.push(d); await DB.put('docs', d);
-    closeModal();
-    openDoc(d.id);
-    if (!isWide()) closeSidebar();
-    scheduleSync();
-  };
-  $('#nOk', card).onclick = ok;
-  $('#nTitle', card).addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) ok(); });
+/* ＋で白紙の記事を作り、タイトル欄にカーソルを置く */
+async function createDoc() {
+  const d = newDocObj('', PRESET_TABS);
+  docs.push(d); await DB.put('docs', d);
+  await openDoc(d.id);
+  if (!isWide()) closeSidebar();
+  $('#titleIn').focus();
 }
+/* 何も書かずに離れた白紙の記事は残さない */
+function isBlankDoc(d) {
+  return !d.title.trim() && !d.aliases.trim() && !Object.keys(d.images).length && d.tabs.every(t => !htmlToText(t.html).trim());
+}
+
+/* タイトルと別名（タイトルの下にチップで並べる） */
+const aliasList = d => d.aliases.split(/[、,，\n]/).map(x => x.trim()).filter(Boolean);
+function renderHead() {
+  if (!cur) return;
+  const ti = $('#titleIn');
+  if (document.activeElement !== ti || ti.dataset.id !== cur.id) { ti.value = cur.title; ti.dataset.id = cur.id; }
+  $('#aliasChips').innerHTML = aliasList(cur).map((a, i) => `<span class="al-chip">${esc(a)}<button data-i="${i}" aria-label="${esc(a)}を消す">${ic('x')}</button></span>`).join('');
+}
+$('#titleIn').addEventListener('input', e => { if (!cur) return; cur.title = e.target.value.trim(); touch(); renderList(); });
+$('#titleIn').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('#aliasIn').focus(); } });
+function addAliases(text) {
+  const add = text.split(/[、,，\n]/).map(x => x.trim()).filter(Boolean);
+  if (!cur || !add.length) return;
+  const list = aliasList(cur);
+  for (const a of add) if (!list.some(x => norm(x) === norm(a))) list.push(a);
+  cur.aliases = list.join('、'); touch(); renderHead(); renderList();
+}
+const aliasIn = $('#aliasIn');
+aliasIn.addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (aliasIn.value.trim()) { addAliases(aliasIn.value); aliasIn.value = ''; }
+    else editor.focus();
+  } else if (e.key === 'Backspace' && !aliasIn.value && cur) {
+    const list = aliasList(cur); if (!list.length) return;
+    list.pop(); cur.aliases = list.join('、'); touch(); renderHead(); renderList();
+  }
+});
+aliasIn.addEventListener('input', () => {
+  if (/[、,，]/.test(aliasIn.value)) { addAliases(aliasIn.value); aliasIn.value = ''; }
+});
+aliasIn.addEventListener('blur', () => { if (aliasIn.value.trim()) { addAliases(aliasIn.value); aliasIn.value = ''; } });
+$('#aliasChips').addEventListener('click', e => {
+  const b = e.target.closest('button[data-i]'); if (!b || !cur) return;
+  const list = aliasList(cur); list.splice(+b.dataset.i, 1);
+  cur.aliases = list.join('、'); touch(); renderHead(); renderList();
+});
+$('#aliasBox').addEventListener('click', e => { if (e.target === e.currentTarget) aliasIn.focus(); });
 
 async function openDoc(id, tabId, lineIdx) {
   if (cur) { captureEditor(); edited = false; await flushSave(); }
-  if (cur && cur.id !== id) await gcImages(cur);
+  if (cur && cur.id !== id) {
+    if (isBlankDoc(cur)) { const del = await getDeleted(); del[cur.id] = Date.now(); await setDeleted(del); await removeDocLocal(cur.id); }
+    else await gcImages(cur);
+  }
   cur = docs.find(d => d.id === id && !isHidden(d)) || null;
   S.lastDoc = cur ? cur.id : null;
   if (cur) {
@@ -322,7 +351,7 @@ function renderAll() {
   $('#emptyView').hidden = has;
   $('#docView').hidden = !has;
   $('#moreBtn').hidden = !has;
-  $('#docTitle').textContent = has ? (cur.title || '無題') : '';
+  renderHead();
   renderTabs();
   if (has) loadEditor();
 }
@@ -369,15 +398,10 @@ $('#tabAdd').addEventListener('click', e => {
 $('#moreBtn').addEventListener('click', e => {
   if (!cur) return;
   const t = curTab();
-  const items = [['rename', 'edit', '記事の名前を変える'], ['alias', 'tag', '別名（検索用）']];
-  if (t) items.push(['-'], ['tab-rename', 'edit', `タブ「${t.name}」の名前を変える`], ['tab-del', 'trash', `タブ「${t.name}」を消す`]);
+  const items = [];
+  if (t) items.push(['tab-rename', 'edit', `タブ「${t.name}」の名前を変える`], ['tab-del', 'trash', `タブ「${t.name}」を消す`]);
   items.push(['-'], ['delete', 'trash', 'この記事を削除', 'danger-btn']);
   showMenu(e.currentTarget, items, async act => {
-    if (act === 'rename') {
-      const v = prompt('記事の名前', cur.title); if (v === null || !v.trim()) return;
-      cur.title = v.trim(); touch(); renderAll();
-    }
-    if (act === 'alias') openAlias();
     if (act === 'tab-rename') {
       const v = prompt('タブの名前', t.name); if (v === null || !v.trim()) return;
       t.name = v.trim(); touch(); renderTabs();
@@ -390,25 +414,11 @@ $('#moreBtn').addEventListener('click', e => {
       touch(); await gcImages(cur); renderTabs(); loadEditor();
     }
     if (act === 'delete') {
-      if (!confirm(`「${cur.title}」を削除します。同期しているすべての端末から消えます。`)) return;
+      if (!confirm(`「${cur.title || '無題'}」を削除します。同期しているすべての端末から消えます。`)) return;
       await deleteDoc(cur.id);
     }
   });
 });
-function openAlias() {
-  const card = openModal(`
-    <h3>別名</h3>
-    <div class="note">ここに書いた言葉で検索しても「${esc(cur.title)}」が出るようになります。「、」で区切って書きます。</div>
-    <label class="fld"><input id="aIn" autocomplete="off" autocapitalize="off" placeholder="脳卒中、stroke、CI"></label>
-    <div class="actions"><button class="secondary" id="aCancel">キャンセル</button><button class="primary" id="aOk">保存</button></div>`);
-  $('#aIn', card).value = cur.aliases || '';
-  setTimeout(() => $('#aIn', card).focus(), 50);
-  $('#aCancel', card).onclick = closeModal;
-  const ok = () => { cur.aliases = $('#aIn', card).value.trim(); touch(); closeModal(); renderList(); };
-  $('#aOk', card).onclick = ok;
-  $('#aIn', card).addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) ok(); });
-}
-
 function showMenu(anchor, items, onPick) {
   const m = $('#menu');
   m.innerHTML = items.map(([a, i, label, cls]) => (a === '-' ? '<hr>' : `<button data-a="${esc(a)}" class="${cls || ''}">${ic(i)}${esc(label)}</button>`)).join('');
@@ -902,8 +912,26 @@ const SCAN_PROMPT = `画像は電子カルテの検査結果画面、または�
 function startScan() {
   if (!cur || !curTab()) return;
   if (!S.geminiKey) { toast('設定で Gemini APIキーを入力してください', 3000); openSettings(); return; }
-  if (matchMedia('(pointer: coarse)').matches && navigator.mediaDevices?.getUserMedia) openCamera();
-  else $('#scanInput').click();
+  if (matchMedia('(pointer: coarse)').matches && navigator.mediaDevices?.getUserMedia) { openCamera(); return; }
+  showMenu($('#btnScan'), [['file', 'photo-plus', '写真を選ぶ'], ['clip', 'clipboard', 'クリップボードの画像']], act => {
+    if (act === 'file') $('#scanInput').click();
+    if (act === 'clip') scanFromClipboard();
+  });
+}
+/* クリップボードの画像を読む（Safari では「ペースト」の確認が出る） */
+async function scanFromClipboard() {
+  let blob = null;
+  try {
+    const items = await navigator.clipboard.read();
+    for (const it of items) {
+      const type = it.types.find(t => t.startsWith('image/'));
+      if (type) { blob = await it.getType(type); break; }
+    }
+  } catch (err) {
+    if (err.name === 'NotAllowedError') { toast('クリップボードを読めませんでした'); return; }
+  }
+  if (!blob) { toast('クリップボードに画像がありません'); return; }
+  try { await openCrop(await loadImg(blob)); } catch (err) { toast(err.message); }
 }
 $('#scanInput').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = '';
@@ -919,7 +947,7 @@ async function openCamera() {
     <video id="camVideo" playsinline muted autoplay></video>
     <div class="cam-msg" id="camMsg">カメラを起動中…</div>
     <div class="cam-bar">
-      <button class="cam-side" data-act="pick">写真から選ぶ</button>
+      <div class="cam-side cam-col"><button data-act="pick">写真から選ぶ</button><button data-act="clip">クリップボード</button></div>
       <button class="cam-shutter" data-act="shot" aria-label="撮影"></button>
       <button class="cam-side" data-act="close">キャンセル</button>
     </div>`;
@@ -931,6 +959,7 @@ async function openCamera() {
     const a = e.target.closest('button')?.dataset.act; if (!a) return;
     if (a === 'close') close();
     if (a === 'pick') { close(); $('#scanInput').click(); }
+    if (a === 'clip') { const p = scanFromClipboard(); close(); await p; }
     if (a === 'shot') {
       if (!video.videoWidth) return;
       const c = document.createElement('canvas');
