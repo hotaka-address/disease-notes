@@ -269,7 +269,7 @@ document.addEventListener('touchend', () => { swipe = null; });
    ========================================================= */
 /* ＋で白紙の記事を作り、タイトル欄にカーソルを置く */
 async function createDoc() {
-  const d = newDocObj('', PRESET_TABS);
+  const d = newDocObj('', ['救急']);
   docs.push(d); await DB.put('docs', d);
   await openDoc(d.id);
   if (!isWide()) closeSidebar();
@@ -360,8 +360,11 @@ function renderTabs() {
   if (!cur) { $('#tabs').innerHTML = ''; return; }
   $('#tabs').innerHTML = cur.tabs.map(t => `<button class="tab${t.id === curTabId ? ' on' : ''}" data-id="${t.id}">${esc(t.name)}</button>`).join('');
   $('#tabs').hidden = !cur.tabs.length;
+  $('#tabs').style.setProperty('--n', cur.tabs.length);
 }
+let tabPressFired = false;
 $('#tabs').addEventListener('click', async e => {
+  if (tabPressFired) { tabPressFired = false; e.preventDefault(); return; }
   const b = e.target.closest('.tab'); if (!b || !cur || b.dataset.id === curTabId) return;
   captureEditor(); await flushSave();
   curTabId = b.dataset.id; S.lastTab[cur.id] = curTabId; saveSettings();
@@ -394,6 +397,43 @@ $('#tabAdd').addEventListener('click', e => {
   });
 });
 
+/* タブを右クリック（iPhone・iPad は長押し）で、名前の変更・削除 */
+function tabMenu(btn) {
+  const t = cur?.tabs.find(x => x.id === btn.dataset.id); if (!t) return;
+  showMenu(btn, [['tab-rename', 'edit', '名前を変える'], ['tab-del', 'trash', 'このタブを消す', 'danger-btn']], async act => {
+    if (act === 'tab-rename') renameTab(t);
+    if (act === 'tab-del') deleteTab(t);
+  });
+}
+$('#tabs').addEventListener('contextmenu', e => {
+  const b = e.target.closest('.tab'); if (!b) return;
+  e.preventDefault(); tabMenu(b);
+});
+let tabPress = null;
+$('#tabs').addEventListener('touchstart', e => {
+  const b = e.target.closest('.tab'); if (!b || e.touches.length !== 1) return;
+  const t0 = e.touches[0];
+  tabPress = { x: t0.clientX, y: t0.clientY, timer: setTimeout(() => { tabPress = null; tabPressFired = true; navigator.vibrate?.(10); tabMenu(b); }, 500) };
+}, { passive: true });
+$('#tabs').addEventListener('touchmove', e => {
+  if (!tabPress) return;
+  const t0 = e.touches[0];
+  if (Math.hypot(t0.clientX - tabPress.x, t0.clientY - tabPress.y) > 10) { clearTimeout(tabPress.timer); tabPress = null; }
+}, { passive: true });
+['touchend', 'touchcancel'].forEach(ev => $('#tabs').addEventListener(ev, () => { if (tabPress) { clearTimeout(tabPress.timer); tabPress = null; } }));
+function renameTab(t) {
+  const v = prompt('タブの名前', t.name); if (v === null || !v.trim()) return;
+  t.name = v.trim(); touch(); renderTabs();
+}
+async function deleteTab(t) {
+  if (t.id === curTabId) captureEditor();
+  if (cur.tabs.length <= 1) { toast('最後のタブは消せません'); return; }
+  if (htmlToText(t.html).trim() && !confirm(`タブ「${t.name}」と、その中身を消します。`)) return;
+  cur.tabs = cur.tabs.filter(x => x.id !== t.id);
+  if (t.id === curTabId) { curTabId = cur.tabs[0].id; S.lastTab[cur.id] = curTabId; saveSettings(); loadEditor(); }
+  touch(); await gcImages(cur); renderTabs();
+}
+
 /* その他メニュー */
 $('#moreBtn').addEventListener('click', e => {
   if (!cur) return;
@@ -402,17 +442,8 @@ $('#moreBtn').addEventListener('click', e => {
   if (t) items.push(['tab-rename', 'edit', `タブ「${t.name}」の名前を変える`], ['tab-del', 'trash', `タブ「${t.name}」を消す`]);
   items.push(['-'], ['delete', 'trash', 'この記事を削除', 'danger-btn']);
   showMenu(e.currentTarget, items, async act => {
-    if (act === 'tab-rename') {
-      const v = prompt('タブの名前', t.name); if (v === null || !v.trim()) return;
-      t.name = v.trim(); touch(); renderTabs();
-    }
-    if (act === 'tab-del') {
-      captureEditor();
-      if (htmlToText(t.html).trim() && !confirm(`タブ「${t.name}」と、その中身を消します。`)) return;
-      cur.tabs = cur.tabs.filter(x => x.id !== t.id);
-      curTabId = cur.tabs[0]?.id || null; S.lastTab[cur.id] = curTabId; saveSettings();
-      touch(); await gcImages(cur); renderTabs(); loadEditor();
-    }
+    if (act === 'tab-rename') renameTab(t);
+    if (act === 'tab-del') deleteTab(t);
     if (act === 'delete') {
       if (!confirm(`「${cur.title || '無題'}」を削除します。同期しているすべての端末から消えます。`)) return;
       await deleteDoc(cur.id);
@@ -505,9 +536,66 @@ function captureEditor() {
   if (!cur || !t) return;
   t.html = sanitize(editor.innerHTML);
 }
-editor.addEventListener('input', () => { if (!cur) return; edited = true; touch(); tocSoon(); });
+editor.addEventListener('input', e => {
+  if (!cur) return;
+  fixLine();
+  if (!e.isComposing) setTimeout(autoBullet, 0);
+  edited = true; touch(); tocSoon();
+});
+editor.addEventListener('compositionend', () => setTimeout(autoBullet, 0));
+/* 区分の行で改行すると、新しい行に「区分：」の見た目が引き継がれてしまうので外す */
+function fixLine() {
+  const l = lineOf(getSelection().anchorNode);
+  if (!l) return;
+  [l, l.previousElementSibling, l.nextElementSibling].forEach(x => {
+    if (!x || !x.classList?.contains('kv')) return;
+    const lb = x.querySelector(':scope > .lb');
+    if (!lb || !lb.textContent.trim()) { if (lb) lb.remove(); x.classList.remove('kv'); }
+  });
+}
+/* 行頭に「・」を打ったら点の箇条書きにする */
+function autoBullet() {
+  const sel = getSelection();
+  if (!sel.rangeCount || !sel.isCollapsed) return;
+  const l = lineOf(sel.anchorNode);
+  if (!l || l.parentNode !== editor || l.tagName !== 'DIV' || l.classList.contains('imgrow')) return;
+  const pre = document.createRange(); pre.selectNodeContents(l); pre.setEnd(sel.anchorNode, sel.anchorOffset);
+  if (!/^[・･]$/.test(pre.toString())) return;
+  const tw = document.createTreeWalker(l, NodeFilter.SHOW_TEXT);
+  let tn; while ((tn = tw.nextNode()) && !tn.nodeValue) {}
+  if (!tn || !/^[・･]/.test(tn.nodeValue)) return;
+  tn.nodeValue = tn.nodeValue.slice(1);
+  if (!l.textContent) l.innerHTML = '<br>';
+  const r = document.createRange();
+  if (tn.isConnected) r.setStart(tn, 0); else r.setStart(l, 0);
+  r.collapse(true); sel.removeAllRanges(); sel.addRange(r);
+  document.execCommand('insertUnorderedList');
+  edited = true; touch();
+}
+/* 下の余白をタップしたら、最後に空の行を足してそこから書けるようにする */
+$('#scroller').addEventListener('click', e => {
+  if (!cur || !curTab() || (e.target !== editor && e.target !== $('#scroller'))) return;
+  const last = editor.lastElementChild;
+  if (last && e.clientY <= last.getBoundingClientRect().bottom) return;
+  let target = last;
+  if (!last || last.tagName !== 'DIV' || last.classList.contains('imgrow') || last.classList.contains('kv') || last.textContent.trim()) {
+    target = document.createElement('div'); target.innerHTML = '<br>'; editor.append(target);
+  }
+  editor.focus({ preventScroll: true });
+  const r = document.createRange(); r.selectNodeContents(target); r.collapse(false);
+  const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+});
 editor.addEventListener('blur', () => { if (lastBlock && lastBlock.isConnected) decorateBlock(lastBlock); });
 editor.addEventListener('keydown', e => {
+  if (e.key === 'Backspace' && !e.isComposing && e.keyCode !== 229 && getSelection().isCollapsed) {
+    const li = getSelection().anchorNode && (getSelection().anchorNode.nodeType === 1 ? getSelection().anchorNode : getSelection().anchorNode.parentNode).closest('li');
+    if (li && editor.contains(li) && !li.textContent.replace(/\u200b/g, '') && !li.querySelector('ul,ol')) {
+      e.preventDefault();
+      document.execCommand(li.parentNode.tagName === 'OL' ? 'insertOrderedList' : 'insertUnorderedList');
+      editor.dispatchEvent(new Event('input'));
+      return;
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     const b = lineOf(getSelection().anchorNode);
     if (b && /^H[23]$/.test(b.tagName)) {
@@ -905,7 +993,9 @@ const SCAN_PROMPT = `画像は電子カルテの検査結果画面、または�
 ルール:
 - 数値・単位・H/Lなどの判定・基準値・コメントは書かない
 - 画面上の区分（例：血液、静脈血、血清、尿、新鮮尿、生化学など）ごとに1行にまとめ、「区分：項目、項目、項目」の形で書く。区分が見当たらない項目は「項目、項目」の形で1行に書く
-- 項目名は画面の表記のまま書く。文字認識の誤りだけを医学的な文脈から直す（例: HbAlc→HbA1c、0とO・1とlの取り違え）
+- 項目名は、臨床でよく使う略称があれば略称で書く（例：ナトリウム→Na、カリウム→K、クロール→Cl、カルシウム→Ca、無機リン→IP、マグネシウム→Mg、総蛋白→TP、アルブミン→Alb、尿素窒素→BUN、クレアチニン→Cre、尿酸→UA、総ビリルビン→t-Bil、直接ビリルビン→D-Bil、アミラーゼ→AMY、フィブリノゲン→FBG、Dダイマー→D-dimer、アンチトロンビンIII→AT-III、血糖→Glu、白血球→WBC、赤血球→RBC、ヘモグロビン→Hb、血小板→Plt）。よく使う略称がない項目は画面の表記のまま書く
+- 「(IF)」「(IFCC)」「(JSCC)」など、測定法・規格の付記は書かない（例：ALP(IF)→ALP、LD(IF)→LD）
+- 文字認識の誤りは医学的な文脈から直す（例: HbAlc→HbA1c、0とO・1とlの取り違え）
 - 患者の氏名・ID・生年月日、利用者名・担当医名・依頼医名、端末名、日付・時刻、オーダー番号、診療科・病棟、画面タイトル、目的分類、ボタンやメニューなど、検査項目以外は一切書かない
 - 出力は上の形式の行だけ。前置き、説明、記号の装飾、コードブロックは付けない`;
 
@@ -1126,7 +1216,7 @@ async function runScan(blob) {
   try {
     const text = await gemini(blob, SCAN_PROMPT, s => { const sp = $('.spinner', card); if (sp && sp.firstChild) sp.firstChild.textContent = `${s} `; });
     clearInterval(tick);
-    showScanResult(text, blob);
+    showScanResult(cleanScan(text), blob);
   } catch (err) {
     clearInterval(tick);
     card.innerHTML = `<h3>検査項目を読み取る</h3><div class="err">${esc(err.message)}</div>
@@ -1134,6 +1224,10 @@ async function runScan(blob) {
     $('#ocrClose', card).onclick = closeModal;
     $('#ocrRetry', card).onclick = () => runScan(blob);
   }
+}
+/* 測定法の付記「(IF)」などを念のため取り除く */
+function cleanScan(text) {
+  return text.replace(/\s*[（(]\s*(IF|IFCC|JSCC|JSCC標準化対応法|IFCC準拠|IFCC対応)\s*[）)]/gi, '');
 }
 function showScanResult(text, blob) {
   const card = openModal(`
@@ -1163,6 +1257,16 @@ function insertLines(lines) {
   else if (at) at.after(...nodes);
   else editor.append(...nodes);
   nodes.forEach(decorateBlock);
+  // 続けて書けるように、すぐ下に空の行を用意してカーソルを置く
+  const lastN = nodes[nodes.length - 1];
+  let next = lastN.nextElementSibling;
+  if (!next || next.tagName !== 'DIV' || next.classList.contains('imgrow') || next.textContent.trim()) {
+    next = document.createElement('div'); next.innerHTML = '<br>'; lastN.after(next);
+  }
+  editor.focus({ preventScroll: true });
+  const cr = document.createRange(); cr.setStart(next, 0); cr.collapse(true);
+  const cs = getSelection(); cs.removeAllRanges(); cs.addRange(cr);
+  lastBlock = next;
   edited = true; touch(); buildToc();
   nodes[0].scrollIntoView({ block: 'center', behavior: 'smooth' });
   nodes.forEach(n => n.classList.add('flash')); setTimeout(() => nodes.forEach(n => n.classList.remove('flash')), 1700);
